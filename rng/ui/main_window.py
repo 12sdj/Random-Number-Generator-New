@@ -6,15 +6,12 @@ from collections import Counter
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QFontMetrics, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QFont, QFontMetrics, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -25,13 +22,31 @@ from PySide6.QtWidgets import (
 
 from rng import theme
 from rng.config import Config
-from rng.engine import EngineConfig, RandomEngine
+from rng.engine import EngineConfig, NoveltyPolicy, RandomEngine
 from rng.i18n import Translator
+from rng.ui.effects import (
+    FX_FANCY,
+    FX_OFF,
+    FX_STANDARD,
+    FX_SUBTLE,
+    ButtonLightOverlay,
+    FxGlowBar,
+    FxNumberLabel,
+    FxStage,
+    normalize_fx_level,
+)
+from rng.ui.history_dialog import HistoryDialog, normalise_row
 from rng.ui.settings import SettingsDialog
+from rng.ui.stats_dialog import StatsDialog
 from rng.ui.tools import CanvasWindow, ClockWindow, PerfWindow
-from rng.ui.anim3d import CoinWindow, DiceWindow
 
 MAX_HISTORY = 100
+FX_MENU_LEVELS = (
+    (FX_OFF, "fx_off"),
+    (FX_SUBTLE, "fx_subtle"),
+    (FX_STANDARD, "fx_standard"),
+    (FX_FANCY, "fx_fancy"),
+)
 
 
 class MainWindow(QMainWindow):
@@ -45,10 +60,11 @@ class MainWindow(QMainWindow):
         self._running = False
         self._seq = 0
         self._disable_close = False
-        self._history: list[tuple[str, str]] = []
+        self._history: list[tuple[str, str, list[int | float]]] = []
         self._counter: Counter = Counter()
         self._windows: dict[str, QWidget] = {}
         self._last_values: list[int | float] = []
+        self._history_dialog: HistoryDialog | None = None
 
         self._engine = RandomEngine(
             EngineConfig(
@@ -66,12 +82,16 @@ class MainWindow(QMainWindow):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
+        self._auto_stop_timer = QTimer(self)
+        self._auto_stop_timer.setSingleShot(True)
+        self._auto_stop_timer.timeout.connect(self._auto_stop_due)
 
         self._apply_engine_config()
         self._apply_theme()
         self._apply_opacity()
         self._refresh_static_texts()
         self._rebuild_number_labels()
+        self._apply_fx()
 
         self.setWindowTitle(self.i18n.tr("app_title"))
         self.resize(720, 480)
@@ -89,6 +109,14 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(24, 16, 24, 16)
         root.setSpacing(12)
 
+        # 整窗白色柔光覆盖层：按钮点击时从按钮位置扩散，覆盖整个主窗口
+        self.light_overlay = ButtonLightOverlay(
+            level=self._fx_level(),
+            accent=self.config.get("accent"),
+            theme_name=self.config.get("theme"),
+            parent=self,
+        )
+
         # 顶部：标题 + 设置按钮
         top = QHBoxLayout()
         self.title_label = QLabel()
@@ -96,46 +124,62 @@ class MainWindow(QMainWindow):
         top.addWidget(self.title_label)
         top.addStretch(1)
         self.settings_btn = QPushButton()
+        self._wire_button_light(self.settings_btn)
         self.settings_btn.clicked.connect(self.open_settings)
         top.addWidget(self.settings_btn)
         root.addLayout(top)
 
         # 数字显示区（可拉伸）
-        self.display = QWidget()
+        self.display = FxStage(
+            level=self._fx_level(),
+            accent=self.config.get("accent"),
+            theme_name=self.config.get("theme"),
+        )
         self.display_layout = QGridLayout(self.display)
-        self.display_layout.setContentsMargins(0, 0, 0, 0)
+        self.display_layout.setContentsMargins(20, 16, 20, 16)
         self.display_layout.setSpacing(8)
-        self.number_labels: list[QLabel] = []
-        self.pair_label: QLabel | None = None
+        self.number_labels: list[FxNumberLabel] = []
+        self.pair_label: FxNumberLabel | None = None
         root.addWidget(self.display, 1)
 
-        # 底部：开始/停止 + 快捷工具
-        bottom = QHBoxLayout()
+        # 底部：开始/停止 + 快捷工具（按钮条整体作为特效舞台的同步光晕伴侣）
+        self.fx_bar = FxGlowBar()
         self.start_btn = QPushButton()
         self.start_btn.setObjectName("primary")
+        self._wire_button_light(self.start_btn)
         self.start_btn.clicked.connect(self.toggle)
-        bottom.addWidget(self.start_btn)
         self.copy_btn = QPushButton()
+        self._wire_button_light(self.copy_btn)
         self.copy_btn.clicked.connect(self.copy_result)
-        bottom.addWidget(self.copy_btn)
         self.history_btn = QPushButton()
+        self._wire_button_light(self.history_btn)
         self.history_btn.clicked.connect(self.show_history)
-        bottom.addWidget(self.history_btn)
         self.stats_btn = QPushButton()
+        self._wire_button_light(self.stats_btn)
         self.stats_btn.clicked.connect(self.show_stats)
-        bottom.addWidget(self.stats_btn)
-        self.dice_btn = QPushButton()
-        self.dice_btn.clicked.connect(self.roll_dice)
-        bottom.addWidget(self.dice_btn)
-        self.coin_btn = QPushButton()
-        self.coin_btn.clicked.connect(self.flip_coin)
-        bottom.addWidget(self.coin_btn)
-        root.addLayout(bottom)
+        for button in (self.start_btn, self.copy_btn, self.history_btn, self.stats_btn):
+            self.fx_bar.add_button(button)
+        self.fx_bar.set_stage(self.display)
+        root.addWidget(self.fx_bar)
 
         # 状态栏
         self.status_label = QLabel()
         self.status_label.setObjectName("status")
         root.addWidget(self.status_label)
+
+    def _wire_button_light(self, button: QPushButton) -> None:
+        """在按钮自身的功能之前连接白色柔光，保证打开对话框的按钮也先生成光效。"""
+        button.clicked.connect(
+            lambda _checked=False, source=button: self._flash_from_button(source)
+        )
+
+    def _flash_from_button(self, button: QPushButton) -> None:
+        """从按钮中心向整窗扩散一束柔和白光。"""
+        overlay = getattr(self, "light_overlay", None)
+        if overlay is None:
+            return
+        anchor = button.mapTo(self, button.rect().center())
+        overlay.start(anchor)
 
     def _build_menu(self) -> None:
         menubar = self.menuBar()
@@ -185,6 +229,20 @@ class MainWindow(QMainWindow):
         self.act_perf.triggered.connect(self.open_perf)
         self.menu_tools.addAction(self.act_perf)
 
+        # 菜单栏快捷切换光效强度（与设置页「特效」共用 fx_level 配置）
+        self.menu_fx = menubar.addMenu(self.i18n.tr("menu_effects"))
+        self.fx_group = QActionGroup(self)
+        self.fx_group.setExclusive(True)
+        self.fx_actions: dict[int, QAction] = {}
+        for level, key in FX_MENU_LEVELS:
+            action = QAction(self.i18n.tr(key), self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked=False, lvl=level: self.set_fx_level(lvl))
+            self.fx_group.addAction(action)
+            self.menu_fx.addAction(action)
+            self.fx_actions[level] = action
+        self._sync_fx_actions()
+
     def _build_shortcuts(self) -> None:
         start = QShortcut(QKeySequence("B"), self)
         start.activated.connect(self.start)
@@ -228,7 +286,7 @@ class MainWindow(QMainWindow):
         elif with_pair:
             self._add_number_label(0, 0, 1, 1)
             symbol = "×" if pair == "times" else "+"
-            self.pair_label = QLabel(symbol)
+            self.pair_label = FxNumberLabel(symbol)
             self.pair_label.setObjectName("pair")
             self.pair_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.pair_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -252,6 +310,7 @@ class MainWindow(QMainWindow):
                 r, c = divmod(i, cols)
                 self._add_number_label(r, c, 1, 1)
 
+        self.display.set_labels(self.number_labels, self.pair_label)
         QTimer.singleShot(0, self._fit_number_font)
 
     def _fit_number_font(self) -> None:
@@ -301,7 +360,7 @@ class MainWindow(QMainWindow):
         return str(int(magnitude))
 
     def _add_number_label(self, row: int, col: int, rspan: int, cspan: int) -> None:
-        label = QLabel("—")
+        label = FxNumberLabel("—")
         label.setObjectName("number")
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # 尺寸交给网格决定，字号由 _fit_number_font 自适应，避免大字号撑爆布局
@@ -370,8 +429,18 @@ class MainWindow(QMainWindow):
         self._running = True
         self._seq = 0
         self._timer.start()
+        self._auto_stop_timer.stop()
+        auto_seconds = self._auto_stop_seconds()
+        if auto_seconds is not None:
+            self._auto_stop_timer.start(auto_seconds * 1000)
         self.start_btn.setText(self.i18n.tr("btn_stop"))
-        self.status_label.setText(self.i18n.tr("status_running"))
+        if auto_seconds is not None:
+            self.status_label.setText(
+                self.i18n.tr("status_running_auto").format(seconds=auto_seconds)
+            )
+        else:
+            self.status_label.setText(self.i18n.tr("status_running"))
+        self.display.start_effects()
         if self.config.get("sound_start"):
             QApplication.beep()
 
@@ -380,22 +449,53 @@ class MainWindow(QMainWindow):
             return
         self._running = False
         self._timer.stop()
+        self._auto_stop_timer.stop()
         count = int(self.config.get("count"))
-        if self.config.get("unique"):
-            values = self._engine.sample_unique(count)
-        else:
-            values = [self._engine.next_value() for _ in range(count)]
+        novelty = self._novelty_policy()
+        values = self._engine.draw(
+            count,
+            unique=bool(self.config.get("unique")),
+            novelty=novelty,
+        )
         self._display_values(values)
         self._record(values)
+        self.display.stop_effects()
         self.start_btn.setText(self.i18n.tr("btn_start"))
         self.status_label.setText("  ".join(self._format(v) for v in values))
         if self.config.get("sound_stop"):
             QApplication.beep()
 
+    def _auto_stop_seconds(self) -> int | None:
+        """当前配置下自动定格的等待秒数；未开启或非法时返回 None。"""
+        if not self.config.get("smart_auto_stop_enabled"):
+            return None
+        try:
+            seconds = int(self.config.get("smart_auto_stop_seconds"))
+        except (TypeError, ValueError):
+            seconds = 3
+        return max(1, min(60, seconds))
+
+    def _novelty_policy(self) -> NoveltyPolicy | None:
+        """按当前历史的出现次数构造「未出现加权」策略；未开启或强度为 0 时返回 None。"""
+        if not self.config.get("smart_unseen_enabled"):
+            return None
+        try:
+            strength = float(self.config.get("smart_unseen_strength")) / 100.0
+        except (TypeError, ValueError):
+            strength = 0.6
+        strength = max(0.0, min(1.0, strength))
+        if strength <= 0.001:
+            return None
+        return NoveltyPolicy(strength=strength, seen_counts=dict(self._counter), enabled=True)
+
+    def _auto_stop_due(self) -> None:
+        if self._running:
+            self.stop()
+
     def _record(self, values: list[int | float]) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         text = "  ".join(self._format(v) for v in values)
-        self._history.append((stamp, text))
+        self._history.append((stamp, text, list(values)))
         if len(self._history) > MAX_HISTORY:
             self._history = self._history[-MAX_HISTORY:]
         self._counter.update(values)
@@ -410,65 +510,29 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(text)
         self.status_label.setText(self.i18n.tr("status_copied"))
 
-    def roll_dice(self) -> None:
-        self._open_tool("dice", lambda: DiceWindow(self.i18n))
-
-    def flip_coin(self) -> None:
-        self._open_tool("coin", lambda: CoinWindow(self.i18n))
-
     def show_history(self) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(self.i18n.tr("history_title"))
-        dialog.resize(320, 420)
-        layout = QVBoxLayout(dialog)
-
-        if not self._history:
-            empty = QLabel(self.i18n.tr("history_empty"))
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(empty)
-        else:
-            lst = QListWidget()
-            for stamp, text in reversed(self._history):
-                QListWidgetItem(f"{stamp}  {text}", lst)
-            lst.itemDoubleClicked.connect(self._copy_history_item)
-            layout.addWidget(lst)
-            hint = QLabel(self.i18n.tr("history_hint"))
-            hint.setObjectName("status")
-            layout.addWidget(hint)
-
-        close_btn = QPushButton(self.i18n.tr("btn_close"))
-        close_btn.clicked.connect(dialog.accept)
-        layout.addWidget(close_btn)
+        dialog = HistoryDialog(self._history, self.i18n, self)
+        dialog.rows_changed.connect(self._on_history_changed)
+        self._history_dialog = dialog
         dialog.exec()
+        self._history_dialog = None
 
-    def _copy_history_item(self, item: QListWidgetItem) -> None:
-        text = item.text().split("  ", 1)[-1]
-        QApplication.clipboard().setText(text)
-        self.status_label.setText(self.i18n.tr("status_copied"))
+    def _on_history_changed(self, rows: list) -> None:
+        """历史窗口删除 / 清空 / 撤销后，同步历史与统计（未出现加权立即用新计数）。"""
+        self._history = [normalise_row(row) for row in rows]  # type: ignore[list-item]
+        self._counter = Counter()
+        for _stamp, _text, values in self._history:
+            self._counter.update(values)
 
     def show_stats(self) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(self.i18n.tr("stats_title"))
-        dialog.resize(320, 440)
-        layout = QVBoxLayout(dialog)
-
-        if not self._counter:
-            empty = QLabel(self.i18n.tr("stats_none"))
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(empty)
-        else:
-            total = sum(self._counter.values())
-            head = QLabel(f"{self.i18n.tr('stats_total')} {total} {self.i18n.tr('stats_times')}")
-            head.setObjectName("status")
-            layout.addWidget(head)
-            lst = QListWidget()
-            for value, freq in self._counter.most_common():
-                QListWidgetItem(f"{self._format(value)}   ×   {freq}", lst)
-            layout.addWidget(lst)
-
-        close_btn = QPushButton(self.i18n.tr("btn_close"))
-        close_btn.clicked.connect(dialog.accept)
-        layout.addWidget(close_btn)
+        dialog = StatsDialog(
+            self._counter,
+            self._format,
+            accent=self.config.get("accent"),
+            theme_name=self.config.get("theme"),
+            tr=self.i18n,
+            parent=self,
+        )
         dialog.exec()
 
     # ------------------------------------------------------------------ 设置
@@ -485,6 +549,7 @@ class MainWindow(QMainWindow):
         self._rebuild_number_labels()
         self._refresh_static_texts()
         self._apply_theme()
+        self._apply_fx()
         self._apply_opacity()
         self.setWindowTitle(self.i18n.tr("app_title"))
 
@@ -495,12 +560,13 @@ class MainWindow(QMainWindow):
         self.copy_btn.setText(self.i18n.tr("btn_copy"))
         self.history_btn.setText(self.i18n.tr("btn_history"))
         self.stats_btn.setText(self.i18n.tr("btn_stats"))
-        self.dice_btn.setText(self.i18n.tr("tool_dice"))
-        self.coin_btn.setText(self.i18n.tr("tool_coin"))
 
         self.menu_program.setTitle(self.i18n.tr("menu_program"))
         self.menu_window.setTitle(self.i18n.tr("menu_window"))
         self.menu_tools.setTitle(self.i18n.tr("menu_tools"))
+        self.menu_fx.setTitle(self.i18n.tr("menu_effects"))
+        for level, key in FX_MENU_LEVELS:
+            self.fx_actions[level].setText(self.i18n.tr(key))
         self.act_settings.setText(self.i18n.tr("menu_settings"))
         self.act_about.setText(self.i18n.tr("menu_about"))
         self.act_license.setText(self.i18n.tr("menu_license"))
@@ -518,6 +584,38 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 窗口
 
+    def _fx_level(self) -> int:
+        """读取并规整光效档位；配置缺失或非法时回退到默认「标准」。"""
+        return normalize_fx_level(self.config.get("fx_level"))
+
+    def _sync_fx_actions(self) -> None:
+        level = self._fx_level()
+        for value, action in self.fx_actions.items():
+            action.blockSignals(True)
+            action.setChecked(value == level)
+            action.blockSignals(False)
+
+    def _apply_fx(self) -> None:
+        """把配置里的档位 / 强调色 / 主题同步到特效舞台（滚动中也可切换）。"""
+        self.display.set_style(
+            self._fx_level(),
+            self.config.get("accent"),
+            self.config.get("theme"),
+        )
+        self.light_overlay.configure(
+            self._fx_level(),
+            self.config.get("accent"),
+            self.config.get("theme"),
+        )
+        self._sync_fx_actions()
+
+    def set_fx_level(self, level: int) -> None:
+        """菜单栏快捷切换光效强度，与设置页「特效」共用同一配置项。"""
+        level = normalize_fx_level(level)
+        if level != self.config.get("fx_level"):
+            self.config.set("fx_level", level)
+        self._apply_fx()
+
     def _apply_theme(self) -> None:
         self.setStyleSheet(
             theme.build_stylesheet(
@@ -534,6 +632,11 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名约定
         super().resizeEvent(event)
         self._fit_number_font()
+        overlay = getattr(self, "light_overlay", None)
+        if overlay is not None:
+            overlay.setGeometry(self.rect())
+            if overlay.active:
+                overlay.raise_()
 
     def toggle_always_on_top(self, checked: bool) -> None:
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
@@ -562,6 +665,9 @@ class MainWindow(QMainWindow):
         if self._disable_close:
             event.ignore()
         else:
+            self._auto_stop_timer.stop()
+            self.display.stop_animation()
+            self.light_overlay.stop_animation()
             event.accept()
 
     # ------------------------------------------------------------------ 工具

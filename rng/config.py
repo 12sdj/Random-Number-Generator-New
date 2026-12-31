@@ -35,7 +35,14 @@ DEFAULTS: dict[str, Any] = {
     "sound_stop": True,
     "ui_font_size": 13,         # 界面整体字体大小（px）
     "result_font_size": 72,     # 结果数字字体大小（px，单独设置）
+    "fx_level": 2,              # 光效强度 0 关闭 / 1 柔和 / 2 标准 / 3 华丽
+    "smart_unseen_enabled": False,   # 自动更改输出：给没出现过的结果加权
+    "smart_unseen_strength": 60,     # 未出现结果加权强度 0-100
+    "smart_auto_stop_enabled": False,  # 自动定格
+    "smart_auto_stop_seconds": 3,      # 自动定格等待秒数 1-60
 }
+
+DEFAULT_KEYS = tuple(DEFAULTS.keys())
 
 
 def app_dir() -> Path:
